@@ -142,7 +142,8 @@ class WebApp:
                   "kits": self.list_kits(), "kit": self.cfg["kit"],
                   "has_clipboard": self.editor.clipboard is not None,
                   "name": self.seq.name, "song": self.seq.song, "saved_songs": self.list_songs(),
-                  "export": self.export_info(), "t5_address": self.cfg.get("t5_address", "t5seq.local")})
+                  "export": self.export_info(),
+                  "mix": {"master": self.seq.master_vol, "rows": self.seq.row_vols}, "t5_address": self.cfg.get("t5_address", "t5seq.local")})
         return d
 
     def set_config_value(self, key, value):
@@ -251,6 +252,11 @@ class WebApp:
             if "ok" in res:
                 self.bump()
             return res
+        elif path == "/api/mix":
+            row, vol = int(body["row"]), max(0, min(127, int(body["vol"])))
+            if row < 0: s.master_vol = vol
+            elif row < len(s.row_vols): s.row_vols[row] = vol
+            s.touched()
         elif path == "/api/audition":
             note = int(body["note"])
             if self.sounds.play(note, 110):
@@ -488,6 +494,9 @@ table.route{border-collapse:collapse;margin-top:8px}
 .kitrow input[type=file]{display:none}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#333;color:#fff;padding:10px 16px;border-radius:8px;display:none;z-index:9}
 .card{background:var(--panel);border-radius:10px;padding:12px;margin-bottom:12px}
+.mixrow{display:grid;grid-template-columns:84px 1fr 38px auto;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.mixrow input[type=range]{width:100%}.mixrow .v{text-align:right;font-variant-numeric:tabular-nums}
+.mixrow.master{font-weight:700}
 .card h3{margin:0 0 10px;font-size:15px;color:#fff}
 .chain{display:flex;flex-direction:column;gap:6px}
 .link{display:grid;grid-template-columns:28px 1fr auto auto;gap:8px;align-items:center;padding:6px;border-radius:8px;background:#22222b}
@@ -499,7 +508,7 @@ table.route{border-collapse:collapse;margin-top:8px}
 a.b{text-decoration:none}
 </style></head><body>
 <header><h1>DRUM808</h1>
-<nav class=tabs><button data-t=pat class=on>Patterns</button><button data-t=songt>Song</button><button data-t=route>Routing</button><button data-t=kits>Kits</button></nav>
+<nav class=tabs><button data-t=pat class=on>Patterns</button><button data-t=songt>Song</button><button data-t=mixt>Mixer</button><button data-t=route>Routing</button><button data-t=kits>Kits</button></nav>
 <div class=status><span id=bpm>BPM --</span><span id=clk class=pill>INT</span><span id=run class=pill>STOP</span></div></header>
 <main>
 <section id=pat class=on>
@@ -527,6 +536,10 @@ a.b{text-decoration:none}
   <p class=hint>To use it on the T5: copy the .t5s file into the <b>songs</b> folder on the T5's SD card, then load it on the T5. The T5 has no song chain, so the chain's patterns become clips (scenes) 1–8 in order, on the DRUMS track.</p></div>
  <div class=card><h3>Saved songs on the RG35XX</h3><div id=savedlist></div>
   <div class=bar style="margin-top:10px"><label class=b>Upload a song (.json)<input type=file id=songup accept=".json,application/json" style="display:none"></label></div></div>
+</section>
+<section id=mixt>
+ <p class=hint>Levels for the RG35XX's drums: 100 is normal, 0 is silent. They're saved with the song. The T5's DRUMS track volume also applies on top.</p>
+ <div class=card id=mixbox></div>
 </section>
 <section id=route>
  <p class=hint>Each row sends to the ticked columns. <b>DRUMS</b> plays that device's channel 10 notes and follows its clock. A green dot means the device is sending.</p>
@@ -598,7 +611,7 @@ function render(){
  document.querySelectorAll('#kitfiles input[type=file]').forEach(inp=>inp.onchange=async()=>{const f=inp.files[0];if(!f)return;toast('Uploading '+f.name+'…');
   const r=await fetch('/api/upload?kit='+encodeURIComponent(kitView)+'&note='+inp.dataset.note+'&name='+encodeURIComponent(f.name),{method:'POST',body:f});
   const j=await r.json().catch(()=>({}));toast(j.error||('Saved '+j.file));await full()});
- renderSong();live()}
+ renderSong();renderMix();live()}
 function renderSong(){
  if(document.activeElement!==$('songname'))$('songname').value=S.name;
  $('songmode').checked=S.song_mode;$('songmode').disabled=!S.song.length&&!S.song_mode;
@@ -622,6 +635,15 @@ function renderSong(){
  document.querySelectorAll('[data-sdel]').forEach(b=>b.onclick=()=>{if(confirm('Delete '+b.dataset.sdel+' from the RG35XX?'))post('/api/song/delete',{name:b.dataset.sdel})});
  liveSong()}
 function t5addrInit(){if(document.activeElement!==$('t5addr')&&!$('t5addr').value)$('t5addr').value=S.t5_address||''}
+function renderMix(){
+ const box=$('mixbox');if(box.contains(document.activeElement)&&document.activeElement.type=='range')return;
+ const rows=[['MASTER',-1,'#ffffff',S.mix.master]].concat(S.rows.map((r,i)=>[r[0],i,COLS[i],S.mix.rows[i]]));
+ box.innerHTML=rows.map(([n,i,c,v])=>'<div class="mixrow'+(i<0?' master':'')+'"><span style="color:'+c+'">'+n+'</span><input type=range min=0 max=127 value='+v+
+  ' data-row='+i+'><span class=v>'+v+'</span><span>'+(i>=0?'<button class=b data-hear='+S.rows[i][1]+'>▶</button>':'<button class=b style="visibility:hidden" tabindex=-1>▶</button>')+'<button class=b data-reset='+i+'>100</button></span></div>').join('');
+ box.querySelectorAll('input[type=range]').forEach(el=>{el.oninput=()=>el.nextElementSibling.textContent=el.value;
+  el.onchange=()=>{el.blur();post('/api/mix',{row:+el.dataset.row,vol:+el.value})}});
+ box.querySelectorAll('[data-reset]').forEach(b=>b.onclick=()=>post('/api/mix',{row:+b.dataset.reset,vol:100}));
+ box.querySelectorAll('[data-hear]').forEach(b=>b.onclick=()=>fetch('/api/audition',{method:'POST',body:JSON.stringify({note:+b.dataset.hear})}))}
 function liveSong(){const L=light||S;document.querySelectorAll('.link').forEach(el=>el.classList.toggle('now',L.song_mode&&L.running&&+el.dataset.i==L.song_pos))}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 $('play').onclick=()=>post('/api/transport',{});

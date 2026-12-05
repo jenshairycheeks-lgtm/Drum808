@@ -100,6 +100,7 @@ class Sounds:
     def __init__(self):
         self.chunks, self.open_hat_channel = {}, -1
         self.gain = 1.0          # from MIDI volume (CC 7) on the drum channel; 100 = normal
+        self.mixer = None        # the Sequencer: master_vol and row_vols (0-127, 100 = normal)
         self.lock = threading.Lock()
 
     def set_cc_volume(self, value):
@@ -130,7 +131,13 @@ class Sounds:
         chunk = self.chunks.get(note)
         if not chunk:
             return False
-        if self.gain <= 0:
+        factor = self.gain
+        mx = self.mixer
+        if mx is not None:
+            row = NOTE_TO_ROW.get(note)
+            rv = mx.row_vols[row] if row is not None else 100
+            factor *= (rv / 100.0) ** 1.5 * (mx.master_vol / 100.0) ** 1.5
+        if factor <= 0:
             return True
         with self.lock:
             if note in (42, 44) and self.open_hat_channel >= 0:   # hats choke the open hat
@@ -139,7 +146,7 @@ class Sounds:
                 self.open_hat_channel = -1
             ch = Mix_PlayChannelTimed(-1, chunk, 0, -1)
             if ch >= 0:
-                Mix_Volume(ch, max(1, min(128, int(128 * (velocity / 127.0) ** 1.3 * self.gain))))
+                Mix_Volume(ch, max(1, min(128, int(128 * (velocity / 127.0) ** 1.3 * factor))))
                 if note == 46: self.open_hat_channel = ch
         return True
 
@@ -182,6 +189,8 @@ class Sequencer:
         self.song = []                     # chain: [[pattern index, repeats], ...]
         self.song_mode = False
         self.song_pos, self.song_rep, self.song_fresh = 0, 0, True
+        self.master_vol = 100              # mixer levels, 0-127 (100 = normal)
+        self.row_vols = [100] * len(ROWS)
         self.lock = threading.RLock()
         self.load()
 
@@ -189,7 +198,8 @@ class Sequencer:
     def to_dict(self):
         return {"format": "drum808-song", "version": 1, "name": self.name, "bpm": self.bpm,
                 "current": self.current, "patterns": self.patterns,
-                "song": self.song, "song_mode": self.song_mode}
+                "song": self.song, "song_mode": self.song_mode,
+                "master_volume": self.master_vol, "row_volumes": self.row_vols}
 
     def from_dict(self, data):
         pats = [[[0] * STEPS for _ in ROWS] for _ in range(NUM_PATTERNS)]
@@ -207,6 +217,9 @@ class Sequencer:
             self.song_mode = bool(data.get("song_mode", False)) and bool(song)
             self.name = clean_name(data.get("name", "UNTITLED")) or "UNTITLED"
             self.song_fresh = True
+            self.master_vol = max(0, min(127, int(data.get("master_volume", 100))))
+            rv = [max(0, min(127, int(v))) for v in data.get("row_volumes", [])[:len(ROWS)]]
+            self.row_vols = rv + [100] * (len(ROWS) - len(rv))
         self.touched()
 
     def load(self):
@@ -836,7 +849,7 @@ class Editor:
         if now - st.message_at < 2.0:
             draw_text(r, st.message, 8, 424, 2, (255, 220, 80))
         draw_text(r, "A STEP  X ACCENT  B HEAR  L1/R1 PATTERN  L2/R2 BPM  START PLAY  SEL+A ROUTING  SEL+B SONG", 8, 448, 1, (130, 130, 130))
-        draw_text(r, "Y COPY  SEL+Y PASTE  SEL+X CLEAR  SEL+R1 SONG MODE  MENU OR HOLD START: EXIT", 8, 462, 1, (130, 130, 130))
+        draw_text(r, "Y COPY  SEL+Y PASTE  SEL+X CLEAR  SEL+R1 SONG MODE  SEL+L1 MIXER  MENU/HOLD START: EXIT", 8, 462, 1, (130, 130, 130))
         SDL_RenderPresent(r)
 
 class RoutingPage:
@@ -919,6 +932,79 @@ class RoutingPage:
         draw_text(r, "GREEN DOT: DEVICE IS SENDING. SAVED BY DEVICE NAME", 8, 444, 1, (130, 130, 130))
         draw_web_info(r, getattr(self, "web", None), 330, 444)
         draw_text(r, "A TICK/UNTICK   B BACK TO PATTERNS   MENU EXIT", 8, 462, 1, (130, 130, 130))
+        SDL_RenderPresent(r)
+
+class MixerPage:
+    """Master level and a level for each drum (0-127, 100 = normal), saved with the song."""
+    STEP = 5
+
+    def __init__(self, seq, sounds, state):
+        self.seq, self.sounds, self.state = seq, sounds, state
+        self.sel = 0                        # 0 = MASTER, 1-12 = drums
+        self.active = False
+
+    def _get(self, i):
+        return self.seq.master_vol if i == 0 else self.seq.row_vols[i - 1]
+
+    def _set(self, i, v):
+        v = max(0, min(127, v))
+        if i == 0: self.seq.master_vol = v
+        else: self.seq.row_vols[i - 1] = v
+        self.seq.touched()
+
+    def handle(self, act, inp):
+        n = len(ROWS) + 1
+        if act == "MENU":
+            self.state.quit = True
+        elif act == "B" or (act == "L1" and inp.is_held("SELECT")):
+            self.active = False
+        elif act == "UP": self.sel = (self.sel - 1) % n
+        elif act == "DOWN": self.sel = (self.sel + 1) % n
+        elif act in ("LEFT", "RIGHT"):
+            step = self.STEP * (3 if inp.is_held("SELECT") else 1)
+            self._set(self.sel, self._get(self.sel) + (step if act == "RIGHT" else -step))
+        elif act == "X":
+            self._set(self.sel, 100)
+            self.state.say("RESET TO 100")
+        elif act == "A":
+            notes = [ROWS[self.sel - 1][1]] if self.sel else [36, 38, 42]
+            for note in notes:
+                if self.sounds.play(note, VEL_NORMAL):
+                    self.state.flash[note] = (time.time(), VEL_NORMAL)
+        elif act == "START":
+            if not self.seq.toggle_internal():
+                self.state.say("THE T5 CONTROLS PLAY/STOP")
+
+    def draw(self, r):
+        st = self.state
+        fill(r, 0, 0, 640, 480, (14, 14, 18))
+        draw_text(r, "MIXER", 8, 8, 3, (255, 90, 40))
+        draw_text(r, "100 IS NORMAL - SAVED WITH THE SONG", 120, 14, 2, (150, 150, 150))
+        y0, rh, bx, bw = 46, 28, 150, 380
+        now = time.time()
+        for i in range(len(ROWS) + 1):
+            y = y0 + i * rh
+            if i == self.sel:
+                fill(r, 4, y - 2, 632, rh - 2, (44, 44, 58))
+            if i == 0:
+                label, col = "MASTER", (255, 255, 255)
+            else:
+                label, col = ROWS[i - 1][0], ROW_COLOURS[i - 1]
+                t = st.flash.get(ROWS[i - 1][1])
+                if t and now - t[0] < 0.15:
+                    fill(r, 8, y + 6, 8, 12, col)
+            v = self._get(i)
+            draw_text(r, label, 22, y + 5, 2, col if i else (230, 230, 230))
+            fill(r, bx, y + 5, bw, 14, (34, 34, 42))
+            fill(r, bx, y + 5, int(bw * v / 127), 14, [int(c * 0.75) for c in col])
+            fill(r, bx + int(bw * 100 / 127), y + 2, 2, 20, (200, 200, 200))     # the 100 mark
+            draw_text(r, "%3d" % v, bx + bw + 16, y + 5, 2, (230, 230, 230))
+            if i == 0 and abs(self.sounds.gain - 1.0) > 0.001:
+                draw_text(r, "T5 VOL", 590, y + 9, 1, (90, 190, 255))
+        if time.time() - st.message_at < 2.0:
+            draw_text(r, st.message, 8, 420, 2, (255, 220, 80))
+        draw_text(r, "UP/DOWN CHOOSE  LEFT/RIGHT LEVEL - HOLD SELECT FOR BIGGER STEPS  X RESET TO 100", 8, 444, 1, (130, 130, 130))
+        draw_text(r, "A HEAR  START PLAY  B BACK   THE T5 DRUMS TRACK VOLUME ALSO APPLIES", 8, 460, 1, (130, 130, 130))
         SDL_RenderPresent(r)
 
 class SongPage:
@@ -1061,6 +1147,7 @@ def main():
 
     state = State()
     seq = Sequencer(sounds, state)
+    sounds.mixer = seq
     hub = Hub(state, seq, sounds)
     inp = Input()
     if not inp.configured():
@@ -1071,6 +1158,7 @@ def main():
     editor = Editor(seq, sounds, state)
     routing = RoutingPage(hub, state)
     songpage = SongPage(seq, state, editor)
+    mixer = MixerPage(seq, sounds, state)
     web = None
     try:
         from web import WebApp
@@ -1090,13 +1178,14 @@ def main():
             elif t == SDL_JOYDEVICEADDED:
                 SDL_JoystickOpen(int.from_bytes(raw[8:12], "little", signed=True))
             for act in inp.feed(raw):
-                if not routing.active and not songpage.active and inp.is_held("SELECT") and act in ("A", "B"):
-                    (routing if act == "A" else songpage).active = True
+                if not (routing.active or songpage.active or mixer.active) and inp.is_held("SELECT") \
+                        and act in ("A", "B", "L1"):
+                    {"A": routing, "B": songpage, "L1": mixer}[act].active = True
                     continue
-                page = routing if routing.active else songpage if songpage.active else editor
+                page = routing if routing.active else songpage if songpage.active else mixer if mixer.active else editor
                 page.handle(act, inp)
         for act in inp.repeats():
-            page = routing if routing.active else songpage if songpage.active else editor
+            page = routing if routing.active else songpage if songpage.active else mixer if mixer.active else editor
             page.handle(act, inp)
         h = inp.held.get("START")
         if h and time.time() - h[0] > 2.0:
@@ -1111,6 +1200,7 @@ def main():
         if ren:
             if routing.active: routing.draw(ren)
             elif songpage.active: songpage.draw(ren)
+            elif mixer.active: mixer.draw(ren)
             else: editor.draw(ren, hub)
         SDL_Delay(16)
 
