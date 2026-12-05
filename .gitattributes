@@ -1,0 +1,6 @@
+# The RG35XX runs Linux: keep Unix line endings on the scripts
+*.sh text eol=lf
+*.py text eol=lf
+*.ini text eol=lf
+*.wav binary
+*.pdf binary

@@ -1,0 +1,11 @@
+# Made by the app on the RG35XX - personal, not source
+patterns.json
+patterns.json.tmp
+routing.json
+buttons.json
+web_pin.txt
+drum808.log
+drum808_errors.txt
+songs/
+__pycache__/
+*.tmp
