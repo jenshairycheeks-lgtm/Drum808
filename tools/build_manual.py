@@ -39,8 +39,8 @@ S = {
     "cellh": ParagraphStyle("cellh", fontName="Sans-Bold", fontSize=10, leading=13.5, textColor=colors.white),
     "note": ParagraphStyle("note", fontName="Sans", fontSize=10.5, leading=14.5, textColor=INK),
     "mono": ParagraphStyle("mono", fontName="Sans", fontSize=10, leading=14, textColor=INK, leftIndent=8),
-    "toc1": ParagraphStyle("toc1", fontName="Sans-Bold", fontSize=11, leading=13.5, spaceBefore=4, leftIndent=0),
-    "toc2": ParagraphStyle("toc2", fontName="Sans", fontSize=9.5, leading=11.6, leftIndent=16, textColor=GREY),
+    "toc1": ParagraphStyle("toc1", fontName="Sans-Bold", fontSize=11, leading=13.5, spaceBefore=3, leftIndent=0),
+    "toc2": ParagraphStyle("toc2", fontName="Sans", fontSize=9.5, leading=11.1, leftIndent=16, textColor=GREY),
     "h1c": ParagraphStyle("h1c", fontName="Sans-Bold", fontSize=21, leading=26, textColor=ORANGE, spaceBefore=4, spaceAfter=8),
 }
 
@@ -127,7 +127,7 @@ def cover(c, doc):
     c.setFont("Sans", 11)
     c.drawString(20 * mm, h - 124 * mm, "LilyGO T5 e-paper sequencer  ·  Anbernic RG35XX drum machine and MIDI hub")
     c.setFont("Sans", 9.5); c.setFillColor(colors.HexColor("#8E8B86"))
-    c.drawString(20 * mm, 20 * mm, "December 2026")
+    c.drawString(20 * mm, 20 * mm, "December 2026 · second edition: track volume and mixer")
 
 def later(c, doc):
     w, h = A4
@@ -241,6 +241,7 @@ table([["Setting", "Meaning"],
        ["Channel − / +", "The MIDI channel the track sends on (1–16)."],
        ["Input − / +", "Recording: which incoming channel this track records (ANY, or 1–16). Lets two keyboards record onto different tracks."],
        ["Note / Octave", "Melodic tracks: where the piano roll starts, and the preview note."],
+       ["Volume − / +", "The track's level, 0–127 in steps of 5 (100 is normal). Sent to the synth as MIDI volume (CC 7) on the track's channel straight away, at every PLAY and after a song loads. Tracks sharing a channel share its volume. The DRUMS track's volume sets Drum808's overall drum level."],
        ["TEST", "Plays the track's sound once."],
        ["ARM REC", "Arms the track for recording (shows ARMED). Arming isn't saved."],
        ["SEND SOUND", "Sends the track's remembered FM-1 sound (see SysEx)."],
@@ -284,11 +285,11 @@ P("The page shows the network, the password for T5-SEQ and the address to type. 
   "<b>Wi-Fi setup</b> on the T5's web page.")
 H2("The T5's web page")
 table([["Tab", "What it's for"],
-       ["Steps", "The 8 tracks' playing clips. Click a track's steps to open the drum editor or the piano roll (drag notes to move or resize; right-click or double-click to delete). Click a name to mute; the gear opens track settings."],
+       ["Steps", "The 8 tracks' playing clips. Click a track's steps to open the drum editor or the piano roll (drag notes to move or resize; right-click or double-click to delete). Click a name to mute; the gear opens track settings, including the Volume slider."],
        ["Clips", "The clip launcher: click to queue, double-click to switch now and edit, scenes play whole columns."],
        ["SysEx", "Upload .syx files, open banks and send voices, choose which track remembers a sound."],
        ["Songs", "Upload .t5s songs, load a song, download a copy. Drum808 can send songs here directly."]], [28, 142])
-note("The <b>Songs</b> tab and receiving songs from Drum808 need the updated T5 firmware (December 2026). "
+note("Track volume, the <b>Songs</b> tab and receiving songs from Drum808 need the updated T5 firmware (December 2026). "
      "Build and flash it from the t5 sequencer folder with <b>python -m platformio run -t upload</b>.", "Firmware")
 story.append(Spacer(1, 10))
 
@@ -321,6 +322,7 @@ table([["Control", "Action"],
        ["Select+R1", "Song mode on / off."],
        ["Select+B", "Open the Song page."],
        ["Select+A", "Open the Routing page."],
+       ["Select+L1", "Open the Mixer page."],
        ["Menu, or hold Start", "Exit."]], [42, 128])
 H3("The 12 drums")
 table([["Row", "Note", "Row", "Note", "Row", "Note"],
@@ -357,6 +359,20 @@ P("Until you change anything: the T5 sends to every other device and to DRUMS, a
 bullets(["Channel 10 notes are played by Drum808 and not passed on to the synths. Set <b>forward_drum_channel = yes</b> in config.ini to pass them on too.",
          "SysEx passes through unchanged, so sending FM-1 voices from the T5 works through the hub.",
          "To play the FM-1 straight from a keyboard, tick the FM-1 column on the keyboard's row."])
+H2("Mixer page (Select+L1)")
+P("A level for the whole kit (MASTER) and for each of the 12 drums, from 0 to 127. <b>100 is normal</b>, 0 is silent and above "
+  "100 is a little louder. Levels are saved with the song, and apply to everything Drum808 plays: its patterns, channel 10 notes "
+  "from the T5 and the sounds you audition.")
+table([["Control", "Action"],
+       ["Up / Down", "Choose MASTER or a drum."],
+       ["Left / Right", "Level −5 / +5 (hold Select for steps of 15; hold the D-pad to repeat)."],
+       ["X", "Reset to 100."],
+       ["A", "Hear the drum (on MASTER: kick, snare and hat)."],
+       ["Start", "Play / stop."],
+       ["B, or Select+L1", "Back to the pattern screen."]], [42, 128])
+P("The T5's DRUMS track volume (MIDI volume on channel 10) applies on top as an overall level; the Mixer page shows "
+  "<b>T5 VOL</b> next to MASTER when it's turned down. Exported T5 songs aren't changed by the mixer, because the T5's drum "
+  "notes play back through Drum808, where the mixer applies anyway.")
 H2("Sounds and kits")
 P("A kit is a folder in <b>kits/</b> with one file per drum, named by its note number, e.g. <b>36_kick.wav</b>. "
   "The included <b>808</b> kit was synthesised specially for Drum808. You can add kits from the web page (below) or by copying "
@@ -368,6 +384,7 @@ P("Open the address shown on the RG35XX (for example <b>http://192.168.1.50:8080
 table([["Tab", "What's there"],
        ["Patterns", "The grid: tap a step to cycle off → on → accent. Tap a drum name to hear it on the RG35XX. Pattern buttons 1–16, tempo, Play/Stop, Copy, Paste, Clear. The playing step is highlighted."],
        ["Song", "Song name and Save, New song, song mode, the chain editor (pattern, repeats, move, delete), downloads, Send to T5, and the list of saved songs (load, download, delete, upload)."],
+       ["Mixer", "Sliders for MASTER and each drum, a ▶ to hear each drum, and 100 to reset a level."],
        ["Routing", "The same tick-box grid as on the device."],
        ["Kits", "Choose the kit in use, create a kit (optionally a copy of another), and per drum: preview ▶, Upload and remove ✕. Changes to the kit in use apply straight away."]],
       [28, 142])
@@ -425,6 +442,9 @@ table([["Problem", "Try this"],
        ["No drums from the RG35XX", "Turn up the RG35XX's volume. Check the drum track sends on channel 10, and that DRUMS is ticked on the T5's row in Routing."],
        ["FM-1 silent through the RG35XX", "Use a powered hub. Check the FM-1 is ticked on the T5's row in Routing, and that the FM-1 appears on the second line of the Drum808 screen."],
        ["Patterns don't follow the T5", "The top line should say EXT while the T5 runs. If it says INT, the T5's clock isn't arriving: check DRUMS is ticked on its row."],
+       ["Drum808 goes silent after a while (playhead still moving)", "That's muOS power saving. In muOS's Power Settings turn off <b>Mute on Display Timeout</b>, and set <b>Idle Input Display Timeout</b> and <b>Idle Input Sleep Timeout</b> to disabled."],
+       ["Occasional clicks from the RG35XX", "Short audio gaps (\"underrun\" in drum808_errors.txt). Drum808 uses a very small audio buffer for low delay; a slightly bigger one can be set if this bothers you."],
+       ["A drum is missing or too quiet", "Check its level on the Mixer page and the T5's DRUMS track volume."],
        ["Buttons do the wrong thing", "Delete buttons.json in the app folder and run the button setup again."],
        ["Web page won't open", "Drum808 must be open. Use the exact address from the screen, including http:// and :8080, on the same Wi-Fi. If the screen says NO WI-FI, connect the RG35XX in muOS settings."],
        ["Send to T5 fails", "Check the T5's Wi-Fi is on, try its IP address instead of t5seq.local, and make sure the T5 has the updated firmware (it has a Songs tab)."],
@@ -436,14 +456,14 @@ story.append(PageBreak())
 H1("Quick reference")
 H2("Drum808 (RG35XX)")
 table([["Anywhere", "Pattern screen", "Song page (Select+B)"],
-       ["Menu / hold Start: exit<br/>Select+A: routing<br/>Select+B: song page<br/>Select+R1: song mode",
+       ["Menu / hold Start: exit<br/>Select+A: routing<br/>Select+B: song page<br/>Select+L1: mixer<br/>Select+R1: song mode",
         "A step · X accent · B hear<br/>L1/R1 pattern · L2/R2 tempo<br/>Start play · Y copy<br/>Select+Y paste · Select+X clear",
         "Left/Right pattern · L1/R1 repeats<br/>A add/duplicate · X delete<br/>Select+Up/Down move<br/>Y edit pattern · B back"]],
       [52, 59, 59])
 H2("T5 Sequencer")
 table([["Board", "Screen", "Files"],
        ["BOOT press: play/stop<br/>BOOT hold: power off",
-        "Tap steps: open editor<br/>Tap name: mute<br/>Hold name: settings<br/>CLIPS: tap play · hold edit · S1–S8 scenes",
+        "Tap steps: open editor<br/>Tap name: mute<br/>Hold name: settings (channel, volume, record)<br/>CLIPS: tap play · hold edit · S1–S8 scenes",
         "SAVE NEW · SAVE OVER · LOAD<br/>EXPORT MIDI · RESET ALL (×2)<br/>SYSEX &gt; · WIFI"]],
       [44, 70, 56])
 
