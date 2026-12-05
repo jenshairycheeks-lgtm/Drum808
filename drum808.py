@@ -99,7 +99,12 @@ ALIASES = {35: 36, 40: 38, 43: 41, 47: 45, 50: 48, 51: 49, 52: 49, 53: 49,
 class Sounds:
     def __init__(self):
         self.chunks, self.open_hat_channel = {}, -1
+        self.gain = 1.0          # from MIDI volume (CC 7) on the drum channel; 100 = normal
         self.lock = threading.Lock()
+
+    def set_cc_volume(self, value):
+        # 100 (the MIDI default) is the normal level; 0 is silent; 127 is a little louder
+        self.gain = (value / 100.0) ** 1.5
 
     def load_kit(self, kit):
         chunks = {}
@@ -125,6 +130,8 @@ class Sounds:
         chunk = self.chunks.get(note)
         if not chunk:
             return False
+        if self.gain <= 0:
+            return True
         with self.lock:
             if note in (42, 44) and self.open_hat_channel >= 0:   # hats choke the open hat
                 if Mix_GetChunk(self.open_hat_channel) == self.chunks.get(46):
@@ -132,7 +139,7 @@ class Sounds:
                 self.open_hat_channel = -1
             ch = Mix_PlayChannelTimed(-1, chunk, 0, -1)
             if ch >= 0:
-                Mix_Volume(ch, max(1, int(128 * (velocity / 127.0) ** 1.3)))
+                Mix_Volume(ch, max(1, min(128, int(128 * (velocity / 127.0) ** 1.3 * self.gain))))
                 if note == 46: self.open_hat_channel = ch
         return True
 
@@ -494,6 +501,9 @@ class Hub:
                     if st == 0xFA: self.seq.on_start(); continue
                     if st == 0xFB: self.seq.on_continue(); continue
                     if st == 0xFC: self.seq.on_stop(); continue
+                    if cin == 0xB and d1 == 7 and (want is None or (st & 0x0F) == want):
+                        self.sounds.set_cc_volume(d2)          # drum volume from the T5's DRUMS track
+                        continue
                     if cin == 9 and d2 > 0 and (want is None or (st & 0x0F) == want):
                         if self.sounds.play(d1, d2):
                             self.state.flash[d1] = (time.time(), d2)
