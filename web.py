@@ -139,6 +139,7 @@ class WebApp:
         d.update({"patterns": self.seq.patterns, "int_bpm": self.seq.bpm,
                   "rows": [[label, note] for label, note in self.rows],
                   "routes": {n: self.hub.route_for(n) for n in names},
+                  "remaps": dict(self.hub.remaps), "drum_ch": self.hub.drum_channel() + 1,
                   "kits": self.list_kits(), "kit": self.cfg["kit"],
                   "has_clipboard": self.editor.clipboard is not None,
                   "name": self.seq.name, "song": self.seq.song, "saved_songs": self.list_songs(),
@@ -187,6 +188,9 @@ class WebApp:
                 return {"error": "The T5 is sending clock, so it controls play/stop."}
         elif path == "/api/route":
             self.hub.set_route(body["src"], body["dst"], bool(body["on"]))
+        elif path == "/api/remap":
+            ch = int(body.get("ch") or 0)
+            self.hub.set_remap(body["src"], ch if 1 <= ch <= 16 else None)
         elif path == "/api/kit/select":
             kit = body["kit"]
             if not KIT_RE.match(kit) or not os.path.isdir(os.path.join(self.kits_dir(), kit)):
@@ -483,7 +487,7 @@ table.grid{border-collapse:separate;border-spacing:3px}
 .grid tr.head td{background:none;height:16px;font-size:10px;color:var(--dim);text-align:center;cursor:default}
 .hint{color:var(--dim);font-size:13px;margin:10px 0}
 table.route{border-collapse:collapse;margin-top:8px}
-.route th{font-size:12px;color:var(--dim);font-weight:500;padding:6px 8px;max-width:110px;word-break:break-word}
+.route th{font-size:12px;color:var(--dim);font-weight:500;padding:6px 6px;min-width:58px;max-width:110px;word-break:normal;overflow-wrap:break-word}
 .route td{text-align:center;padding:8px}.route th.src{text-align:left;color:#fff;font-size:14px;white-space:nowrap}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#333;margin-right:6px}.dot.on{background:var(--ok)}
 .chk{width:34px;height:34px;border-radius:7px;border:2px solid #5a5a68;background:#18181f;cursor:pointer}
@@ -542,7 +546,7 @@ a.b{text-decoration:none}
  <div class=card id=mixbox></div>
 </section>
 <section id=route>
- <p class=hint>Each row sends to the ticked columns. <b>DRUMS</b> plays that device's channel 10 notes and follows its clock. A green dot means the device is sending.</p>
+ <p class=hint>Each row sends to the ticked columns. <b>DRUMS</b> plays that device's channel 10 notes and follows its clock. A green dot means the device is sending. <b>Play as drums</b> turns one of a device's channels into channel 10 everywhere, for keyboards that can't select channel 10.</p>
  <div id=routebox></div>
 </section>
 <section id=kits>
@@ -551,7 +555,8 @@ a.b{text-decoration:none}
  <div class="card bar"><input type=text id=newkit placeholder="New kit name" maxlength=32>
   <label><input type=checkbox id=copykit checked> start from a copy of the selected kit</label><button class=b id=mkkit>Create</button></div>
  <div class=card id=kitfiles></div>
- <p class=hint>Upload WAV, OGG, FLAC or MP3. Each drum holds one sound; uploading replaces it. Changes to the kit in use take effect straight away.</p>
+ <p class=hint>Upload WAV, OGG, FLAC or MP3. Each drum holds one sound; uploading replaces it. Changes to the kit in use take effect straight away.
+  Pedal hat (note 44) and maracas (note 70) have no row on the pattern grid: they play when the T5 or a keyboard sends those notes. If a kit has no pedal hat, the closed hat plays instead.</p>
 </section>
 </main><div id=toast></div>
 <script>
@@ -590,19 +595,24 @@ function render(){
  // routing
  const devs=S.devices,dsts=devs.concat(['DRUMS']);let rh='';
  if(!devs.length)rh='<p class=hint>No USB MIDI devices connected to the RG35XX.</p>';else{
-  rh='<div class=gridwrap><table class=route><tr><th></th>'+dsts.map(d=>'<th>'+esc(d)+'</th>').join('')+'</tr>';
+  rh='<div class=gridwrap><table class=route><tr><th></th>'+dsts.map(d=>'<th>'+esc(d)+'</th>').join('')+'<th>Play as drums (ch '+S.drum_ch+')</th></tr>';
   devs.forEach(src=>{rh+='<tr><th class=src><span class=dot data-n="'+esc(src)+'"></span>'+esc(src)+'</th>';
    dsts.forEach(dst=>{if(dst==src)rh+='<td class=self>—</td>';else{const on=(S.routes[src]||[]).includes(dst);
-    rh+='<td><button class="chk'+(on?' on':'')+'" data-src="'+esc(src)+'" data-dst="'+esc(dst)+'" data-on="'+(on?1:0)+'"></button></td>'}});rh+='</tr>'});
+    rh+='<td><button class="chk'+(on?' on':'')+'" data-src="'+esc(src)+'" data-dst="'+esc(dst)+'" data-on="'+(on?1:0)+'"></button></td>'}});
+   const rm=S.remaps[src]||0;let o='<option value=0'+(rm?'':' selected')+'>off</option>';
+   for(let c=1;c<=16;c++)if(c!=S.drum_ch)o+='<option value='+c+(c==rm?' selected':'')+'>channel '+c+'</option>';
+   rh+='<td><select class=remap data-src="'+esc(src)+'">'+o+'</select></td></tr>'});
   rh+='</table></div>'}
  $('routebox').innerHTML=rh;
  document.querySelectorAll('.chk').forEach(b=>b.onclick=()=>post('/api/route',{src:b.dataset.src,dst:b.dataset.dst,on:b.dataset.on=='0'}));
+ document.querySelectorAll('select.remap').forEach(sl=>sl.onchange=()=>post('/api/remap',{src:sl.dataset.src,ch:+sl.value}));
  // kits
  const ks=Object.keys(S.kits);if(!kitView||!S.kits[kitView])kitView=S.kit;const sel=$('kitsel');
  sel.innerHTML=ks.map(k=>'<option'+(k==kitView?' selected':'')+'>'+esc(k)+'</option>').join('');
  $('activekit').textContent='In use: '+S.kit;const files=S.kits[kitView]||[];let kh='<b>'+esc(kitView)+'</b>';
- S.rows.forEach((row,r)=>{const f=files.find(x=>x.split('_')[0]==String(row[1]));
-  kh+='<div class=kitrow><span class=name style="color:'+COLS[r]+'">'+row[0]+'</span><span class=file>'+(f?esc(f):'<i>empty</i>')+'</span><span class=acts>'+
+ const kitRows=S.rows.map((row,r)=>[row[0],row[1],COLS[r]]).concat([['PEDAL HAT',44,'#7ac8b8'],['MARACAS',70,'#c8c8c8']]);
+ kitRows.forEach(([label,note,col])=>{const row=[label,note];const f=files.find(x=>x.split('_')[0]==String(row[1]));
+  kh+='<div class=kitrow><span class=name style="color:'+col+'">'+row[0]+'</span><span class=file>'+(f?esc(f):'<i>empty</i>')+'</span><span class=acts>'+
   (f?'<button class=b data-play="'+esc(f)+'">▶</button>':'')+'<label class=b>Upload<input type=file accept=".wav,.ogg,.flac,.mp3,audio/*" data-note="'+row[1]+'"></label>'+
   (f?'<button class=b data-del="'+esc(f)+'">✕</button>':'')+'</span></div>'});
  $('kitfiles').innerHTML=kh;

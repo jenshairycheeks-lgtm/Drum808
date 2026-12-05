@@ -412,6 +412,7 @@ class Port:
 
 DRUMS = "DRUMS"
 ROUTING_PATH = os.path.join(APP_DIR, "routing.json")
+CHANMAP_PATH = os.path.join(APP_DIR, "channel_map.json")   # device name -> channel that becomes the drum channel
 
 class Hub:
     def __init__(self, state, seq, sounds):
@@ -420,6 +421,10 @@ class Hub:
         self.lock = threading.Lock()
         self.activity = {}               # device name -> last time it sent something
         self.rev = 0
+        try:
+            self.remaps = {k: int(v) for k, v in json.load(open(CHANMAP_PATH)).items() if 1 <= int(v) <= 16}
+        except Exception:
+            self.remaps = {}
         try:
             self.routes = {k: list(v) for k, v in json.load(open(ROUTING_PATH)).items()}
         except Exception:
@@ -457,6 +462,22 @@ class Hub:
             f.flush(); os.fsync(f.fileno())
         os.replace(tmp, ROUTING_PATH)
         log("routing:", self.routes)
+
+    def drum_channel(self):
+        ch = CONFIG["channel_index"]
+        return 9 if ch is None else ch
+
+    def set_remap(self, name, ch):
+        """ch 1-16: that channel from this device is treated as the drum channel. None = off."""
+        if ch: self.remaps[name] = int(ch)
+        else: self.remaps.pop(name, None)
+        tmp = CHANMAP_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.remaps, f, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, CHANMAP_PATH)
+        self.rev += 1
+        log("channel map:", self.remaps)
 
     def targets(self, src):
         want = set(self.route_for(src.name))
@@ -498,16 +519,21 @@ class Hub:
                     self.activity[port.name] = time.time()
                 route = self.route_for(port.name)
                 to_drums = DRUMS in route
-                fwd = bytearray()
+                remap = self.remaps.get(port.name)
+                fwd_all, fwd_synth = bytearray(), bytearray()
                 for i in range(0, n - 3, 4):
                     pkt = data[i:i + 4]
                     cin = pkt[0] & 0x0F
                     if cin == 0:
                         continue
                     st, d1, d2 = pkt[1], pkt[2], pkt[3]
+                    if remap and 8 <= cin <= 14 and 0x80 <= st < 0xF0 and (st & 0x0F) == remap - 1:
+                        st = (st & 0xF0) | self.drum_channel()          # e.g. keyboard channel 9 -> 10
+                        pkt = bytes([pkt[0], st, d1, d2])
                     is_drum_note = cin in (8, 9) and want is not None and (st & 0x0F) == want
+                    fwd_all += pkt
                     if not (is_drum_note and not CONFIG["fwd_drums"]):
-                        fwd += pkt
+                        fwd_synth += pkt                   # synths don't get the drum channel's notes
                     if not to_drums:
                         continue
                     if st == 0xF8: self.seq.on_clock(); continue
@@ -520,9 +546,12 @@ class Hub:
                     if cin == 9 and d2 > 0 and (want is None or (st & 0x0F) == want):
                         if self.sounds.play(d1, d2):
                             self.state.flash[d1] = (time.time(), d2)
-                if fwd:
+                if fwd_all:
                     for t in self.targets(port):
-                        t.write(bytes(fwd))
+                        # the controller (T5) gets everything, so it can record drums too
+                        out = fwd_all if t.is_controller else fwd_synth
+                        if out:
+                            t.write(bytes(out))
         except OSError as e:
             log("lost", port.name, repr(e))
         finally:
@@ -875,6 +904,17 @@ class RoutingPage:
         elif act == "DOWN": self.r = (self.r + 1) % len(srcs)
         elif act == "LEFT": self.c = (self.c - 1) % len(dsts)
         elif act == "RIGHT": self.c = (self.c + 1) % len(dsts)
+        elif act == "X":
+            self.r = min(self.r, len(srcs) - 1)
+            src = srcs[self.r]
+            drum = self.hub.drum_channel() + 1
+            cur = self.hub.remaps.get(src)
+            nxt = (cur or 0) + 1
+            if nxt == drum: nxt += 1
+            if nxt > 16: nxt = None
+            self.hub.set_remap(src, nxt)
+            self.state.say(("%s: CHANNEL %d PLAYS AS %d (DRUMS)" % (src.upper()[:14], nxt, drum)) if nxt
+                           else "%s: NO CHANNEL CHANGE" % src.upper()[:14])
         elif act == "A":
             self.r, self.c = min(self.r, len(srcs) - 1), min(self.c, len(dsts) - 1)
             src, dst = srcs[self.r], dsts[self.c]
@@ -911,7 +951,10 @@ class RoutingPage:
                     fill(r, 0, y - 4, 200, rh - 4, (40, 40, 52))
                 busy = now - self.hub.activity.get(src, 0) < 0.3
                 fill(r, 8, y + 8, 8, 8, (80, 230, 120) if busy else (50, 50, 60))
-                draw_text(r, src.upper()[:15], 22, y + 6, 2, (230, 230, 230))
+                draw_text(r, src.upper()[:15], 22, y + 2, 2, (230, 230, 230))
+                rm = self.hub.remaps.get(src)
+                if rm:
+                    draw_text(r, "CH %d > %d DRUMS" % (rm, self.hub.drum_channel() + 1), 22, y + 21, 1, (255, 90, 40))
                 route = self.hub.route_for(src)
                 for ci, dst in enumerate(dsts):
                     x = x0 + ci * cw
@@ -931,7 +974,7 @@ class RoutingPage:
         draw_text(r, "DRUMS: PLAYS CHANNEL 10 NOTES AND FOLLOWS ITS CLOCK", 8, 430, 1, (130, 130, 130))
         draw_text(r, "GREEN DOT: DEVICE IS SENDING. SAVED BY DEVICE NAME", 8, 444, 1, (130, 130, 130))
         draw_web_info(r, getattr(self, "web", None), 330, 444)
-        draw_text(r, "A TICK/UNTICK   B BACK TO PATTERNS   MENU EXIT", 8, 462, 1, (130, 130, 130))
+        draw_text(r, "A TICK/UNTICK   X CHANNEL TO PLAY AS DRUMS   B BACK TO PATTERNS   MENU EXIT", 8, 462, 1, (130, 130, 130))
         SDL_RenderPresent(r)
 
 class MixerPage:
