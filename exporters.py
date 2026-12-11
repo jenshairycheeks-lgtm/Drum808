@@ -1,5 +1,5 @@
 """
-Song exporters for Drum808.
+Song exporters for Drum.
 
 * to_t5s(): a song file the T5 Sequencer loads from its SD card (/songs/NAME.t5s).
   Byte layout matches songRead()/songWrite() in the T5's storage.cpp, file version 7:
@@ -45,7 +45,7 @@ def _track_record(name, drum, channel, velocity, kit, note=48):
 
 
 def to_t5s(song, rows):
-    """song: Drum808 song dict; rows: [(label, note), ...]. Returns (bytes, notes list)."""
+    """song: Drum song dict; rows: [(label, note), ...]. Returns (bytes, notes list)."""
     notes_out = []
     order = song_patterns(song)
     if len(order) > T5_CLIPS:
@@ -141,7 +141,7 @@ def to_midi(song, rows, ppq=96):
     end = bar * STEPS * step_ticks
 
     tempo = int(60000000 / max(40, min(300, float(song.get("bpm", 120)))))
-    name = song.get("name", "DRUM808").encode("ascii", "replace")
+    name = song.get("name", "DRUM").encode("ascii", "replace")
     trk0 = (b"\x00\xff\x03" + _varlen(len(name)) + name +
             b"\x00\xff\x51\x03" + tempo.to_bytes(3, "big") +
             b"\x00\xff\x58\x04\x04\x02\x18\x08" + b"\x00\xff\x2f\x00")

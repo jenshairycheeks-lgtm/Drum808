@@ -2,8 +2,12 @@
 patterns.json
 patterns.json.tmp
 routing.json
+channel_map.json
 buttons.json
+audio.json
 web_pin.txt
+drum.log
+drum_errors.txt
 drum808.log
 drum808_errors.txt
 songs/

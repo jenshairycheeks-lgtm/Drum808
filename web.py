@@ -1,6 +1,6 @@
 """
-Drum808 web interface: pattern editor, routing and kit manager over Wi-Fi.
-Started from drum808.py; talks to the same sequencer / hub / sounds objects.
+Drum web interface: pattern editor, mixer, sound output, routing and kit manager over Wi-Fi.
+Started from drum.py; talks to the same sequencer / hub / sounds objects.
 """
 import os, re, json, time, random, secrets, shutil, socket, threading, urllib.parse
 import exporters
@@ -124,9 +124,16 @@ class WebApp:
         order = exporters.song_patterns(self.seq.to_dict())[:exporters.T5_CLIPS]
         return {"clips": [p + 1 for p in order], "notes": notes}
 
+    def audio_state(self):
+        a = getattr(self, "audio", None)
+        if a is None:
+            return {"outputs": [], "wanted": "", "current": ""}
+        return {"outputs": list(a.outputs), "wanted": a.wanted, "current": a.current or ""}
+
     def light_state(self):
         s = self.seq
-        return {"rev": self.rev + getattr(s, "rev", 0) + getattr(self.hub, "rev", 0), "step": s.step if s.running() else -1,
+        a_rev = getattr(getattr(self, "audio", None), "rev", 0)
+        return {"rev": self.rev + getattr(s, "rev", 0) + getattr(self.hub, "rev", 0) + a_rev, "step": s.step if s.running() else -1,
                 "running": s.running(), "external": s.external(),
                 "bpm": round(s.display_bpm() or 0, 1), "current": s.current, "queued": s.queued,
                 "devices": [n for n, _ in self.hub.names()],
@@ -144,7 +151,8 @@ class WebApp:
                   "has_clipboard": self.editor.clipboard is not None,
                   "name": self.seq.name, "song": self.seq.song, "saved_songs": self.list_songs(),
                   "export": self.export_info(),
-                  "mix": {"master": self.seq.master_vol, "rows": self.seq.row_vols}, "t5_address": self.cfg.get("t5_address", "t5seq.local")})
+                  "mix": {"master": self.seq.master_vol, "rows": self.seq.row_vols},
+                  "audio": self.audio_state(), "t5_address": self.cfg.get("t5_address", "t5seq.local")})
         return d
 
     def set_config_value(self, key, value):
@@ -261,6 +269,11 @@ class WebApp:
             if row < 0: s.master_vol = vol
             elif row < len(s.row_vols): s.row_vols[row] = vol
             s.touched()
+        elif path == "/api/audio":
+            a = getattr(self, "audio", None)
+            if a is None:
+                return {"error": "Sound output can't be changed"}
+            a.request = str(body.get("output", ""))[:200]      # applied by the app's main loop
         elif path == "/api/audition":
             note = int(body["note"])
             if self.sounds.play(note, 110):
@@ -364,7 +377,7 @@ class WebApp:
                         else:
                             data = json.dumps(app.seq.to_dict()).encode()
                         return self.send(200, data, "application/json",
-                                         {"Content-Disposition": 'attachment; filename="%s.drum808.json"' % fn})
+                                         {"Content-Disposition": 'attachment; filename="%s.drum.json"' % fn})
                 m = re.match(r"^/kitfile/([^/]+)/([^/]+)$", path)
                 if m:
                     kit, fn = urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2))
@@ -399,7 +412,7 @@ class WebApp:
                     try:
                         data = json.loads(raw)
                         if not isinstance(data.get("patterns"), list):
-                            raise ValueError("not a Drum808 song file")
+                            raise ValueError("not a Drum song file")
                         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                         name = clean_song_name(data.get("name") or q.get("name", ["SONG"])[0].rsplit(".", 1)[0]) or "SONG"
                         base, n = name, 2
@@ -449,17 +462,17 @@ class WebApp:
 
 
 LOGIN_HTML = """<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>Drum808</title>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Drum</title>
 <style>body{background:#0e0e12;color:#ddd;font:16px system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0}
 form{background:#1a1a22;padding:28px;border-radius:12px;text-align:center;width:260px}
 h1{color:#ff5a28;margin:0 0 6px;letter-spacing:2px}input{font-size:24px;width:180px;text-align:center;padding:8px;border-radius:8px;border:1px solid #444;background:#0e0e12;color:#fff;letter-spacing:6px}
 button{margin-top:14px;font-size:16px;padding:10px 26px;border:0;border-radius:8px;background:#ff5a28;color:#111;font-weight:600}
 p{color:#888;font-size:13px}.err{color:#ff7070}</style></head><body>
-<form method=post action=/login><h1>DRUM808</h1><p>Enter the PIN shown on the RG35XX</p><!--ERR-->
+<form method=post action=/login><h1>DRUM</h1><p>Enter the PIN shown on the RG35XX</p><!--ERR-->
 <input name=pin inputmode=numeric autocomplete=off autofocus><br><button>Open</button></form></body></html>"""
 
 PAGE_HTML = r"""<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>Drum808</title>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Drum</title>
 <style>
 :root{--bg:#0e0e12;--panel:#1a1a22;--line:#2c2c38;--txt:#ddd;--dim:#888;--acc:#ff5a28;--ok:#50e678}
 *{box-sizing:border-box}body{background:var(--bg);color:var(--txt);font:15px system-ui,sans-serif;margin:0}
@@ -511,7 +524,7 @@ table.route{border-collapse:collapse;margin-top:8px}
 .tog{display:flex;gap:8px;align-items:center}.tog input{width:20px;height:20px}
 a.b{text-decoration:none}
 </style></head><body>
-<header><h1>DRUM808</h1>
+<header><h1>DRUM</h1>
 <nav class=tabs><button data-t=pat class=on>Patterns</button><button data-t=songt>Song</button><button data-t=mixt>Mixer</button><button data-t=route>Routing</button><button data-t=kits>Kits</button></nav>
 <div class=status><span id=bpm>BPM --</span><span id=clk class=pill>INT</span><span id=run class=pill>STOP</span></div></header>
 <main>
@@ -543,6 +556,8 @@ a.b{text-decoration:none}
 </section>
 <section id=mixt>
  <p class=hint>Levels for the RG35XX's drums: 100 is normal, 0 is silent. They're saved with the song. The T5's DRUMS track volume also applies on top.</p>
+ <div class=card><h3>Sound output</h3><select id=audioout style="width:100%"></select>
+  <p class=hint>Where the RG35XX's drums play. If the chosen output is unplugged, the default is used until it's back.</p></div>
  <div class=card id=mixbox></div>
 </section>
 <section id=route>
@@ -645,7 +660,14 @@ function renderSong(){
  document.querySelectorAll('[data-sdel]').forEach(b=>b.onclick=()=>{if(confirm('Delete '+b.dataset.sdel+' from the RG35XX?'))post('/api/song/delete',{name:b.dataset.sdel})});
  liveSong()}
 function t5addrInit(){if(document.activeElement!==$('t5addr')&&!$('t5addr').value)$('t5addr').value=S.t5_address||''}
+function renderAudio(){
+ const sel=$('audioout');if(document.activeElement===sel)return;const A=S.audio||{outputs:[],wanted:'',current:''};
+ const opts=[''].concat(A.outputs);if(A.wanted&&!opts.includes(A.wanted))opts.push(A.wanted);
+ sel.innerHTML=opts.map(o=>'<option value="'+esc(o)+'"'+(o==A.wanted?' selected':'')+'>'+(o?esc(o):'Default (system output)')+
+  (o&&o==A.wanted&&A.current!=o?' – not found, using default':'')+'</option>').join('');
+ sel.onchange=()=>{sel.blur();post('/api/audio',{output:sel.value})}}
 function renderMix(){
+ renderAudio();
  const box=$('mixbox');if(box.contains(document.activeElement)&&document.activeElement.type=='range')return;
  const rows=[['MASTER',-1,'#ffffff',S.mix.master]].concat(S.rows.map((r,i)=>[r[0],i,COLS[i],S.mix.rows[i]]));
  box.innerHTML=rows.map(([n,i,c,v])=>'<div class="mixrow'+(i<0?' master':'')+'"><span style="color:'+c+'">'+n+'</span><input type=range min=0 max=127 value='+v+

@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Drum808 v2 - drum machine, pattern editor and USB MIDI hub for muOS (RG35XX family).
+Drum v3 - drum machine, pattern editor and USB MIDI hub for the RG35XX family,
+on ROCKNIX or muOS.
 
-* Reads/writes USB MIDI devices directly through usbfs (the muOS kernel has no
-  USB MIDI driver), so it works with the T5 and the FM-1 on a powered hub.
+* USB MIDI: on ROCKNIX the kernel's USB MIDI driver owns the devices, so they are
+  read and written through ALSA raw MIDI (/dev/snd/midiC*D0). On muOS, whose kernel
+  has no USB MIDI driver, they are read directly through usbfs. Works with the T5
+  and the FM-1 on a powered hub either way.
+* Audio output is selectable (Mixer page / web page), e.g. the RG35XX's own
+  speaker or the FM-1 as a USB sound card on ROCKNIX.
 * Hub: everything from the controller (T5) goes to the other devices (FM-1),
   and everything from the other devices goes back to the controller.
   Raw USB-MIDI packets are forwarded, so SysEx passes through untouched.
@@ -11,10 +16,10 @@ Drum808 v2 - drum machine, pattern editor and USB MIDI hub for muOS (RG35XX fami
   start/stop, with an internal tempo when there is no clock. Channel 10 notes
   from the T5 also play, so you can layer.
 """
-import os, sys, glob, time, json, fcntl, ctypes, errno, threading, traceback
+import os, sys, glob, time, json, fcntl, ctypes, errno, select, subprocess, threading, traceback
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_log = open(os.path.join(APP_DIR, "drum808.log"), "w")
+_log = open(os.path.join(APP_DIR, "drum.log"), "w")
 _log_lock = threading.Lock()
 
 def log(*a):
@@ -78,6 +83,11 @@ SDL_JoystickOpen = sig(SDL, "SDL_JoystickOpen", vp, i32)
 SDL_ShowCursor = sig(SDL, "SDL_ShowCursor", i32, i32)
 SDL_RWFromFile = sig(SDL, "SDL_RWFromFile", vp, ctypes.c_char_p, ctypes.c_char_p)
 SDL_Quit = sig(SDL, "SDL_Quit", None)
+SDL_InitSubSystem = sig(SDL, "SDL_InitSubSystem", i32, u32)
+SDL_QuitSubSystem = sig(SDL, "SDL_QuitSubSystem", None, u32)
+SDL_GetCurrentAudioDriver = sig(SDL, "SDL_GetCurrentAudioDriver", ctypes.c_char_p)
+SDL_GetNumAudioDevices = sig(SDL, "SDL_GetNumAudioDevices", i32, i32)
+SDL_GetAudioDeviceName = sig(SDL, "SDL_GetAudioDeviceName", ctypes.c_char_p, i32, i32)
 Mix_OpenAudio = sig(MIX, "Mix_OpenAudio", i32, i32, ctypes.c_uint16, i32, i32)
 Mix_AllocateChannels = sig(MIX, "Mix_AllocateChannels", i32, i32)
 Mix_LoadWAV_RW = sig(MIX, "Mix_LoadWAV_RW", vp, vp, i32)
@@ -86,10 +96,17 @@ Mix_Volume = sig(MIX, "Mix_Volume", i32, i32, i32)
 Mix_HaltChannel = sig(MIX, "Mix_HaltChannel", i32, i32)
 Mix_GetChunk = sig(MIX, "Mix_GetChunk", vp, i32)
 Mix_CloseAudio = sig(MIX, "Mix_CloseAudio", None)
+Mix_FreeChunk = sig(MIX, "Mix_FreeChunk", None, vp)
+try:
+    Mix_OpenAudioDevice = sig(MIX, "Mix_OpenAudioDevice", i32, i32, ctypes.c_uint16, i32, i32, ctypes.c_char_p, i32)
+except AttributeError:            # very old SDL2_mixer: default output only
+    Mix_OpenAudioDevice = None
 
 SDL_QUIT, SDL_KEYDOWN, SDL_KEYUP = 0x100, 0x300, 0x301
 SDL_JOYAXISMOTION, SDL_JOYHATMOTION = 0x600, 0x602
 SDL_JOYBUTTONDOWN, SDL_JOYBUTTONUP, SDL_JOYDEVICEADDED = 0x603, 0x604, 0x605
+SDL_AUDIODEVICEADDED, SDL_AUDIODEVICEREMOVED = 0x1100, 0x1101
+SDL_INIT_AUDIO, SDL_INIT_VIDEO, SDL_INIT_JOYSTICK = 0x10, 0x20, 0x200
 AUDIO_S16LSB, SDLK_ESCAPE = 0x8010, 27
 
 # ================================================================ sounds
@@ -150,6 +167,153 @@ class Sounds:
                 if note == 46: self.open_hat_channel = ch
         return True
 
+
+# ================================================================ audio output
+AUDIO_PATH = os.path.join(APP_DIR, "audio.json")      # {"output": ""} - "" = system default
+
+def init_audio_subsystem():
+    """Prefer PipeWire / PulseAudio (ROCKNIX), so outputs have readable names and
+    can be switched; otherwise SDL's own choice (muOS)."""
+    if os.environ.get("SDL_AUDIODRIVER"):
+        candidates = [os.environ["SDL_AUDIODRIVER"]]
+    else:
+        candidates = ["pipewire", "pulseaudio", None]
+    for drv in candidates:
+        if drv: os.environ["SDL_AUDIODRIVER"] = drv
+        else: os.environ.pop("SDL_AUDIODRIVER", None)
+        if SDL_InitSubSystem(SDL_INIT_AUDIO) == 0:
+            log("audio driver:", (SDL_GetCurrentAudioDriver() or b"?").decode())
+            return True
+        log("audio driver", drv or "default", "failed:", SDL_GetError())
+    return False
+
+def full_volume_usb_cards(cards):
+    """USB sound cards (the FM-1) start with their own volume at 0. PipeWire does the
+    volume in software (see rocknix/52-drum.conf), so set the card itself to full."""
+    for n in cards:
+        try:
+            subprocess.run(["amixer", "-q", "-c", str(n), "sset", "PCM", "100%"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            log("USB sound card", n, "volume set to 100%")
+        except Exception as e:
+            log("amixer for card", n, "failed:", repr(e))
+
+def usb_sound_cards():
+    out = set()
+    for p in glob.glob("/proc/asound/card*/usbid"):
+        try: out.add(int(p.split("/")[3][4:]))
+        except ValueError: pass
+    return out
+
+class AudioOut:
+    """Which output the drums play through. The choice is remembered; if that output
+    isn't there (FM-1 unplugged) the system default is used until it comes back."""
+    def __init__(self, sounds, state):
+        self.sounds, self.state = sounds, state
+        self.wanted = ""            # saved choice, "" = default
+        self.current = None         # name actually open ("" = default), None = closed
+        self.outputs = []           # names SDL can see right now
+        self.request = None         # set from the web thread, applied on the main thread
+        self.rev = 0
+        self.cards = set()
+        self.next_check = 0.0
+        try:
+            self.wanted = str(json.load(open(AUDIO_PATH)).get("output", ""))
+        except Exception:
+            pass
+
+    def list_outputs(self):
+        names = []
+        for i in range(max(0, SDL_GetNumAudioDevices(0))):
+            n = SDL_GetAudioDeviceName(i, 0)
+            if n:
+                n = n.decode(errors="replace")
+                if n not in names: names.append(n)
+        return names
+
+    def choices(self):
+        """For the Mixer page: default first, then the outputs (plus the saved one if missing)."""
+        out = [""] + self.outputs
+        if self.wanted and self.wanted not in out: out.append(self.wanted)
+        return out
+
+    def _open(self, name):
+        dev = name.encode() if name else None
+        for chunk in (256, 512, 1024):
+            if Mix_OpenAudioDevice is not None:
+                ok = Mix_OpenAudioDevice(44100, AUDIO_S16LSB, 2, chunk, dev, 0) == 0
+            else:
+                ok = dev is None and Mix_OpenAudio(44100, AUDIO_S16LSB, 2, chunk) == 0
+            if ok:
+                log("audio open:", name or "default", "buffer", chunk)
+                return True
+            log("opening", name or "default", "buffer", chunk, "failed:", SDL_GetError())
+        return False
+
+    def open(self, name):
+        """(Re)open the mixer on an output and reload the kit for it."""
+        snd = self.sounds
+        if self.current is not None:
+            with snd.lock:
+                Mix_HaltChannel(-1)
+                old, snd.chunks, snd.open_hat_channel = snd.chunks, {}, -1
+            Mix_CloseAudio()
+            for c in set(old.values()):
+                Mix_FreeChunk(c)
+            self.current = None
+        if not self._open(name):
+            if not name or not self._open(""):
+                return False
+            name = ""
+        self.current = name
+        Mix_AllocateChannels(32)
+        snd.load_kit(CONFIG["kit"])
+        self.rev += 1
+        return True
+
+    def choose(self, name):
+        """Main thread only. Remembers the choice and switches to it."""
+        self.wanted = name or ""
+        try:
+            with open(AUDIO_PATH + ".tmp", "w") as f:
+                json.dump({"output": self.wanted}, f); f.flush(); os.fsync(f.fileno())
+            os.replace(AUDIO_PATH + ".tmp", AUDIO_PATH)
+        except OSError as e:
+            log("could not save audio choice:", repr(e))
+        self.next_check = 0.0
+        self.check(force=True)
+
+    def check(self, force=False):
+        """Main thread, called every frame: applies web requests, notices plugging and
+        unplugging, and keeps the remembered output in use when it's there."""
+        if self.request is not None:
+            name, self.request = self.request, None
+            return self.choose(name)
+        now = time.time()
+        if not force and now < self.next_check:
+            return
+        self.next_check = now + 1.0
+        cards = usb_sound_cards()
+        new_cards = cards - self.cards
+        self.cards = cards
+        if new_cards:
+            full_volume_usb_cards(new_cards)
+        outs = self.list_outputs()
+        if outs != self.outputs:
+            self.outputs = outs
+            self.rev += 1
+            log("audio outputs:", outs)
+        target = self.wanted if self.wanted in outs else ""
+        if target != self.current or self.current is None:
+            if self.open(target):
+                if target == self.wanted or not self.wanted:
+                    self.state.say("SOUND: " + (target or "DEFAULT").upper()[:30])
+                else:
+                    self.state.say("%s NOT FOUND - DEFAULT OUTPUT" % self.wanted.upper()[:20])
+
+    def label(self, name):
+        return name if name else "DEFAULT"
+
 # ================================================================ drum rows
 ROWS = [("KICK", 36), ("SNARE", 38), ("CLAP", 39), ("RIM", 37), ("C HAT", 42), ("O HAT", 46),
         ("LO TOM", 41), ("MID TOM", 45), ("HI TOM", 48), ("CYMBAL", 49), ("COWBELL", 56), ("CLAVES", 75)]
@@ -196,7 +360,7 @@ class Sequencer:
 
     # ---- storage
     def to_dict(self):
-        return {"format": "drum808-song", "version": 1, "name": self.name, "bpm": self.bpm,
+        return {"format": "drum-song", "version": 1, "name": self.name, "bpm": self.bpm,
                 "current": self.current, "patterns": self.patterns,
                 "song": self.song, "song_mode": self.song_mode,
                 "master_volume": self.master_vol, "row_volumes": self.row_vols}
@@ -366,11 +530,129 @@ def scan_midi_devices():
             if rd(ep + "/direction") == "in": ep_in = addr
             elif rd(ep + "/direction") == "out": ep_out = addr
         parent = os.path.join(os.path.dirname(dev), os.path.basename(dev).split(":")[0])
-        found.append({"key": "%s#%s" % (parent, rd(parent + "/devnum")), "parent": parent,
-                      "name": rd(parent + "/product", "USB MIDI"),
-                      "ifnum": int(rd(dev + "/bInterfaceNumber", "0"), 16),
-                      "ep_in": ep_in, "ep_out": ep_out})
+        info = {"key": "%s#%s" % (parent, rd(parent + "/devnum")), "parent": parent,
+                "name": rd(parent + "/product", "USB MIDI"),
+                "ifnum": int(rd(dev + "/bInterfaceNumber", "0"), 16),
+                "ep_in": ep_in, "ep_out": ep_out, "rawmidi": None}
+        if os.path.exists(dev + "/driver"):
+            # a kernel driver owns it (ROCKNIX): use its ALSA raw MIDI device instead
+            info["rawmidi"] = rawmidi_for(parent)
+            if not info["rawmidi"]:
+                continue            # driver still setting up; try again next scan
+        found.append(info)
     return found
+
+def rawmidi_for(parent):
+    """/dev/snd/midiC<card>D0 for the ALSA card that belongs to this USB device."""
+    want = os.path.realpath(parent)
+    for card in glob.glob("/sys/class/sound/card*"):
+        if os.path.dirname(os.path.realpath(card + "/device")) == want:
+            path = "/dev/snd/midiC%sD0" % card.rsplit("card", 1)[1]
+            if os.path.exists(path):
+                return path
+    return None
+
+# USB-MIDI packet <-> MIDI byte stream (raw MIDI devices speak bytes)
+CIN_LEN = {0x2: 2, 0x3: 3, 0x4: 3, 0x5: 1, 0x6: 2, 0x7: 3, 0x8: 3, 0x9: 3,
+           0xA: 3, 0xB: 3, 0xC: 2, 0xD: 2, 0xE: 3, 0xF: 1}
+
+def packets_to_bytes(data):
+    out = bytearray()
+    for i in range(0, len(data) - 3, 4):
+        n = CIN_LEN.get(data[i] & 0x0F)
+        if n: out += data[i + 1:i + 1 + n]
+    return bytes(out)
+
+class MidiParser:
+    """MIDI bytes -> 4-byte USB-MIDI packets (cable 0), with running status and SysEx."""
+    def __init__(self):
+        self.cur, self.need, self.buf = 0, 0, []
+        self.sysex = None
+
+    def feed(self, data):
+        out = bytearray()
+        for b in data:
+            if b >= 0xF8:                                   # realtime: clock, start, stop...
+                out += bytes([0x0F, b, 0, 0]); continue
+            if b == 0xF0:
+                self.sysex, self.cur = [0xF0], 0; continue
+            if b == 0xF7:
+                if self.sysex is not None:
+                    self.sysex.append(0xF7)
+                    n = len(self.sysex)
+                    out += bytes([0x04 + n] + self.sysex + [0] * (3 - n))
+                self.sysex = None; continue
+            if b & 0x80:
+                self.sysex = None
+                if b >= 0xF0:                               # system common
+                    if b == 0xF6: out += bytes([0x05, b, 0, 0]); self.cur = 0
+                    elif b in (0xF1, 0xF3): self.cur, self.need, self.buf = b, 1, []
+                    elif b == 0xF2: self.cur, self.need, self.buf = b, 2, []
+                    else: self.cur = 0
+                    continue
+                self.cur, self.buf = b, []
+                self.need = 1 if (b & 0xF0) in (0xC0, 0xD0) else 2
+                continue
+            if self.sysex is not None:                      # SysEx data, 3 bytes a packet
+                self.sysex.append(b)
+                if len(self.sysex) == 3:
+                    out += bytes([0x04] + self.sysex); self.sysex = []
+                continue
+            if not self.cur:
+                continue
+            self.buf.append(b)
+            if len(self.buf) == self.need:
+                st = self.cur
+                cin = (0x02 if self.need == 1 else 0x03) if st >= 0xF0 else st >> 4
+                out += bytes([cin, st] + self.buf + [0] * (2 - self.need))
+                self.buf = []
+                if st >= 0xF0: self.cur = 0                 # no running status for these
+        return bytes(out)
+
+class RawMidiPort:
+    """A USB MIDI device through the kernel driver (ALSA raw MIDI)."""
+    def __init__(self, info):
+        self.info, self.name = info, info["name"]
+        self.is_controller = CONFIG["controller_match"].lower() in self.name.lower()
+        self.fd = os.open(info["rawmidi"], os.O_RDWR | os.O_NONBLOCK)
+        self.parser = MidiParser()
+        self.wlock = threading.Lock()
+        self.alive = True
+
+    def read(self):
+        r, _, _ = select.select([self.fd], [], [], 0.1)
+        if not r:
+            return b""
+        try:
+            data = os.read(self.fd, 512)
+        except BlockingIOError:
+            return b""
+        if not data:
+            raise OSError(errno.ENODEV, "device gone")
+        return self.parser.feed(data)
+
+    def write(self, data):
+        if not self.alive or not data:
+            return
+        out = packets_to_bytes(data)
+        with self.wlock:
+            deadline = time.time() + 0.2
+            while out and time.time() < deadline:
+                try:
+                    out = out[os.write(self.fd, out):]
+                except BlockingIOError:
+                    select.select([], [self.fd], [], 0.02)
+                except OSError as e:
+                    log("write to", self.name, "failed:", repr(e))
+                    return
+
+    def close(self):
+        self.alive = False
+        try: os.close(self.fd)
+        except Exception: pass
+
+def open_port(info):
+    return RawMidiPort(info) if info.get("rawmidi") else Port(info)
 
 class Port:
     def __init__(self, info):
@@ -379,7 +661,7 @@ class Port:
         bus, devn = int(rd(info["parent"] + "/busnum")), int(rd(info["parent"] + "/devnum"))
         path = "/dev/bus/usb/%03d/%03d" % (bus, devn)
         if not os.path.exists(path):
-            path = "/tmp/drum808_usb_%d_%d" % (bus, devn)
+            path = "/tmp/drum_usb_%d_%d" % (bus, devn)
             try: os.remove(path)
             except OSError: pass
             os.mknod(path, 0o600 | 0o020000, os.makedev(189, (bus - 1) * 128 + (devn - 1)))
@@ -387,7 +669,18 @@ class Port:
         fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, ctypes.c_uint(info["ifnum"]))
         self.wlock = threading.Lock()
         self.wbuf = ctypes.create_string_buffer(512)
+        self.rbuf = ctypes.create_string_buffer(512)
         self.alive = True
+
+    def read(self):
+        x = BulkTransfer(self.info["ep_in"], 512, 100, ctypes.cast(self.rbuf, ctypes.c_void_p))
+        try:
+            n = fcntl.ioctl(self.fd, USBDEVFS_BULK, x)
+        except OSError as e:
+            if e.errno in (errno.ETIMEDOUT, errno.ETIME, errno.EAGAIN):
+                return b""
+            raise
+        return self.rbuf.raw[:n]
 
     def write(self, data):
         if not self.alive or self.info["ep_out"] is None or not data:
@@ -420,6 +713,7 @@ class Hub:
         self.ports = {}
         self.lock = threading.Lock()
         self.activity = {}               # device name -> last time it sent something
+        self.failed = {}                 # key -> last error logged (so it's logged once)
         self.rev = 0
         try:
             self.remaps = {k: int(v) for k, v in json.load(open(CHANMAP_PATH)).items() if 1 <= int(v) <= 16}
@@ -489,12 +783,14 @@ class Hub:
             for info in scan_midi_devices():
                 with self.lock:
                     known = info["key"] in self.ports
-                if known or info["ep_in"] is None:
+                if known or (info["ep_in"] is None and not info["rawmidi"]):
                     continue
                 try:
-                    port = Port(info)
+                    port = open_port(info)
                 except Exception as e:
-                    log("could not open", info["name"], repr(e))
+                    if self.failed.get(info["key"]) != repr(e):
+                        self.failed[info["key"]] = repr(e)
+                        log("could not open", info["name"], repr(e))
                     continue
                 with self.lock:
                     self.ports[info["key"]] = port
@@ -503,20 +799,14 @@ class Hub:
             time.sleep(1.0)
 
     def reader(self, port):
-        buf = ctypes.create_string_buffer(512)
         want = CONFIG["channel_index"]
         try:
             while not self.state.quit:
-                x = BulkTransfer(port.info["ep_in"], 512, 100, ctypes.cast(buf, ctypes.c_void_p))
-                try:
-                    n = fcntl.ioctl(port.fd, USBDEVFS_BULK, x)
-                except OSError as e:
-                    if e.errno in (errno.ETIMEDOUT, errno.ETIME, errno.EAGAIN):
-                        continue
-                    raise
-                data = buf.raw[:n]
-                if n:
-                    self.activity[port.name] = time.time()
+                data = port.read()
+                n = len(data)
+                if not n:
+                    continue
+                self.activity[port.name] = time.time()
                 route = self.route_for(port.name)
                 to_drums = DRUMS in route
                 remap = self.remaps.get(port.name)
@@ -815,7 +1105,7 @@ class Editor:
         seq, st = self.seq, self.state
         fill(r, 0, 0, 640, 480, (14, 14, 18))
         # header
-        draw_text(r, "DRUM808", 8, 8, 3, (255, 90, 40))
+        draw_text(r, "DRUM", 8, 8, 3, (255, 90, 40))
         ptxt = "PAT %02d" % (seq.current + 1)
         if seq.song_mode and seq.song:
             ptxt = "SNG %d/%d" % (seq.song_pos % len(seq.song) + 1, len(seq.song))
@@ -978,39 +1268,49 @@ class RoutingPage:
         SDL_RenderPresent(r)
 
 class MixerPage:
-    """Master level and a level for each drum (0-127, 100 = normal), saved with the song."""
+    """Sound output, master level and a level for each drum (0-127, 100 = normal).
+    Levels are saved with the song; the output choice is saved in audio.json."""
     STEP = 5
 
-    def __init__(self, seq, sounds, state):
-        self.seq, self.sounds, self.state = seq, sounds, state
-        self.sel = 0                        # 0 = MASTER, 1-12 = drums
+    def __init__(self, seq, sounds, state, audio):
+        self.seq, self.sounds, self.state, self.audio = seq, sounds, state, audio
+        self.sel = 1                        # 0 = OUTPUT, 1 = MASTER, 2-13 = drums
         self.active = False
 
     def _get(self, i):
-        return self.seq.master_vol if i == 0 else self.seq.row_vols[i - 1]
+        return self.seq.master_vol if i == 1 else self.seq.row_vols[i - 2]
 
     def _set(self, i, v):
         v = max(0, min(127, v))
-        if i == 0: self.seq.master_vol = v
-        else: self.seq.row_vols[i - 1] = v
+        if i == 1: self.seq.master_vol = v
+        else: self.seq.row_vols[i - 2] = v
         self.seq.touched()
 
+    def _cycle_output(self, d):
+        ch = self.audio.choices()
+        i = ch.index(self.audio.wanted) if self.audio.wanted in ch else 0
+        self.audio.choose(ch[(i + d) % len(ch)])
+
     def handle(self, act, inp):
-        n = len(ROWS) + 1
+        n = len(ROWS) + 2
         if act == "MENU":
             self.state.quit = True
         elif act == "B" or (act == "L1" and inp.is_held("SELECT")):
             self.active = False
         elif act == "UP": self.sel = (self.sel - 1) % n
         elif act == "DOWN": self.sel = (self.sel + 1) % n
+        elif act in ("LEFT", "RIGHT") and self.sel == 0:
+            self._cycle_output(1 if act == "RIGHT" else -1)
         elif act in ("LEFT", "RIGHT"):
             step = self.STEP * (3 if inp.is_held("SELECT") else 1)
             self._set(self.sel, self._get(self.sel) + (step if act == "RIGHT" else -step))
+        elif act == "X" and self.sel == 0:
+            self.audio.choose("")
         elif act == "X":
             self._set(self.sel, 100)
             self.state.say("RESET TO 100")
         elif act == "A":
-            notes = [ROWS[self.sel - 1][1]] if self.sel else [36, 38, 42]
+            notes = [ROWS[self.sel - 2][1]] if self.sel >= 2 else [36, 38, 42]
             for note in notes:
                 if self.sounds.play(note, VEL_NORMAL):
                     self.state.flash[note] = (time.time(), VEL_NORMAL)
@@ -1023,30 +1323,39 @@ class MixerPage:
         fill(r, 0, 0, 640, 480, (14, 14, 18))
         draw_text(r, "MIXER", 8, 8, 3, (255, 90, 40))
         draw_text(r, "100 IS NORMAL - SAVED WITH THE SONG", 120, 14, 2, (150, 150, 150))
-        y0, rh, bx, bw = 46, 28, 150, 380
+        y0, rh, bx, bw = 44, 26, 150, 380
         now = time.time()
-        for i in range(len(ROWS) + 1):
+        for i in range(len(ROWS) + 2):
             y = y0 + i * rh
             if i == self.sel:
                 fill(r, 4, y - 2, 632, rh - 2, (44, 44, 58))
             if i == 0:
+                a = self.audio
+                name = a.label(a.wanted)
+                if a.wanted and a.current != a.wanted:
+                    name += " (NOT FOUND)"
+                draw_text(r, "OUTPUT", 22, y + 5, 2, (230, 230, 230))
+                draw_text(r, "< " + name.upper()[:36] + " >", bx, y + 5, 2,
+                          (90, 190, 255) if i == self.sel else (200, 200, 200))
+                continue
+            if i == 1:
                 label, col = "MASTER", (255, 255, 255)
             else:
-                label, col = ROWS[i - 1][0], ROW_COLOURS[i - 1]
-                t = st.flash.get(ROWS[i - 1][1])
+                label, col = ROWS[i - 2][0], ROW_COLOURS[i - 2]
+                t = st.flash.get(ROWS[i - 2][1])
                 if t and now - t[0] < 0.15:
                     fill(r, 8, y + 6, 8, 12, col)
             v = self._get(i)
-            draw_text(r, label, 22, y + 5, 2, col if i else (230, 230, 230))
+            draw_text(r, label, 22, y + 5, 2, col if i > 1 else (230, 230, 230))
             fill(r, bx, y + 5, bw, 14, (34, 34, 42))
             fill(r, bx, y + 5, int(bw * v / 127), 14, [int(c * 0.75) for c in col])
             fill(r, bx + int(bw * 100 / 127), y + 2, 2, 20, (200, 200, 200))     # the 100 mark
             draw_text(r, "%3d" % v, bx + bw + 16, y + 5, 2, (230, 230, 230))
-            if i == 0 and abs(self.sounds.gain - 1.0) > 0.001:
+            if i == 1 and abs(self.sounds.gain - 1.0) > 0.001:
                 draw_text(r, "T5 VOL", 590, y + 9, 1, (90, 190, 255))
         if time.time() - st.message_at < 2.0:
-            draw_text(r, st.message, 8, 420, 2, (255, 220, 80))
-        draw_text(r, "UP/DOWN CHOOSE  LEFT/RIGHT LEVEL - HOLD SELECT FOR BIGGER STEPS  X RESET TO 100", 8, 444, 1, (130, 130, 130))
+            draw_text(r, st.message, 8, 430, 2, (255, 220, 80))
+        draw_text(r, "UP/DOWN CHOOSE  LEFT/RIGHT LEVEL OR OUTPUT - HOLD SELECT FOR BIGGER STEPS  X RESET", 8, 444, 1, (130, 130, 130))
         draw_text(r, "A HEAR  START PLAY  B BACK   THE T5 DRUMS TRACK VOLUME ALSO APPLIES", 8, 460, 1, (130, 130, 130))
         SDL_RenderPresent(r)
 
@@ -1168,18 +1477,18 @@ class SongPage:
 
 def main():
     load_config()
-    if SDL_Init(0x10 | 0x20 | 0x200) != 0:
+    if SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0:
         log("SDL_Init failed:", SDL_GetError()); return 1
-    for chunk in (256, 512, 1024):
-        if Mix_OpenAudio(44100, AUDIO_S16LSB, 2, chunk) == 0:
-            log("audio open, buffer", chunk); break
-        log("Mix_OpenAudio", chunk, "failed:", SDL_GetError())
-    else:
+    if not init_audio_subsystem():
         return 1
-    Mix_AllocateChannels(32)
-    sounds = Sounds(); sounds.load_kit(CONFIG["kit"])
+    state = State()
+    sounds = Sounds()
+    audio = AudioOut(sounds, state)
+    audio.check(force=True)
+    if audio.current is None:
+        log("no audio output could be opened"); return 1
 
-    win = SDL_CreateWindow(b"Drum808", 0, 0, 640, 480, 0x1 | 0x4)
+    win = SDL_CreateWindow(b"Drum", 0, 0, 640, 480, 0x1 | 0x4)
     ren = (SDL_CreateRenderer(win, -1, 0x2 | 0x4) or SDL_CreateRenderer(win, -1, 0x1)) if win else None
     if ren:
         SDL_RenderSetLogicalSize(ren, 640, 480); SDL_ShowCursor(0)
@@ -1188,7 +1497,6 @@ def main():
     for i in range(SDL_NumJoysticks()):
         SDL_JoystickOpen(i)
 
-    state = State()
     seq = Sequencer(sounds, state)
     sounds.mixer = seq
     hub = Hub(state, seq, sounds)
@@ -1201,11 +1509,12 @@ def main():
     editor = Editor(seq, sounds, state)
     routing = RoutingPage(hub, state)
     songpage = SongPage(seq, state, editor)
-    mixer = MixerPage(seq, sounds, state)
+    mixer = MixerPage(seq, sounds, state, audio)
     web = None
     try:
         from web import WebApp
         web = WebApp(APP_DIR, CONFIG, seq, hub, sounds, state, editor, ROWS, log)
+        web.audio = audio
         web.start()
     except Exception:
         log("web interface failed to start:", traceback.format_exc())
@@ -1220,6 +1529,8 @@ def main():
                 state.quit = True
             elif t == SDL_JOYDEVICEADDED:
                 SDL_JoystickOpen(int.from_bytes(raw[8:12], "little", signed=True))
+            elif t in (SDL_AUDIODEVICEADDED, SDL_AUDIODEVICEREMOVED) and not raw[12]:
+                audio.next_check = 0.0          # an output came or went: look now
             for act in inp.feed(raw):
                 if not (routing.active or songpage.active or mixer.active) and inp.is_held("SELECT") \
                         and act in ("A", "B", "L1"):
@@ -1235,6 +1546,7 @@ def main():
             state.quit = True
         if seq.dirty_at and time.time() - seq.dirty_at > 2.0:
             seq.save()
+        audio.check()
         if state.reload_kit:
             kit, state.reload_kit = state.reload_kit, None
             CONFIG["kit"] = kit
